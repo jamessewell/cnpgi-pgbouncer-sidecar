@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test Go plugin
+        run: |
+          go test -race ./...
+          go vet ./...
+      - name: Build and load plugin
+        run: |
+          go install sigs.k8s.io/kind@v0.32.0
+          docker build -t pgbouncer-sidecar-plugin:dev .
+          kind create cluster --name pgbouncer-sidecar --wait 90s
+          kind load docker-image pgbouncer-sidecar-plugin:dev --name pgbouncer-sidecar
+      - name: Install CNPG and cert-manager
+        run: |
+          kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.30.2/releases/cnpg-1.30.2.yaml
+          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.20.3/cert-manager.yaml
+          kubectl -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=180s
+          kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=180s
+          kubectl -n cert-manager rollout status deployment/cert-manager --timeout=180s
+      - name: Apply the shipped manifests
+        run: |
+          kubectl apply -f deploy/plugin.yaml
+          kubectl -n cnpg-system rollout status deployment/pgbouncer-sidecar --timeout=180s
+          kubectl apply -f examples/cluster.yaml
+          kubectl wait --for=condition=Ready cluster/pgbouncer-demo --timeout=300s
+      - name: Query both pooled Services
+        run: |
+          primary=$(kubectl get cluster pgbouncer-demo -o jsonpath='{.status.currentPrimary}')
+          password=$(kubectl get secret pgbouncer-demo-app -o jsonpath='{.data.password}' | base64 -d)
+          echo "::add-mask::$password"
+          query_pool() {
+            kubectl exec "$primary" -c postgres -- env PGPASSWORD="$password" PGCONNECT_TIMEOUT=5 \
+              psql -XAt -v ON_ERROR_STOP=1 -h "pgbouncer-demo-pool-$1" -p 6432 -U app -d app \
+              -c 'SELECT current_user, pg_is_in_recovery(), inet_server_addr(), inet_server_port()'
+          }
+          for attempt in {1..10}; do
+            if [[ $(query_pool rw) == 'app|f|127.0.0.1|5432' && $(query_pool ro) == 'app|t|127.0.0.1|5432' ]]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Pooled Services did not return the expected role and loopback address' >&2
+          exit 1
+      - name: Show cluster state on failure
+        if: failure()
+        run: kubectl get clusters,pods,services -A

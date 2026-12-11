@@ -1,0 +1,76 @@
+# Disposable example. Use generated credentials and client TLS outside local testing.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pgbouncer-demo-config
+stringData:
+  pgbouncer.ini: |
+    [databases]
+    * = host=127.0.0.1 port=5432
+    app = host=127.0.0.1 port=5432 dbname=app
+
+    [pgbouncer]
+    listen_addr = 0.0.0.0
+    listen_port = 6432
+    unix_socket_dir =
+    pool_mode = transaction
+    default_pool_size = 10
+    auth_type = scram-sha-256
+    auth_file = /etc/pgbouncer-sidecar/userlist.txt
+    auth_user = pgbouncer_auth
+    auth_dbname = app
+    auth_query = SELECT * FROM pooler_auth.lookup($1)
+    server_tls_sslmode = disable
+  userlist.txt: |
+    "pgbouncer_auth" "local-demo-auth-password"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pgbouncer-demo
+spec:
+  instances: 2
+  storage:
+    size: 1Gi
+  plugins:
+    - name: pgbouncer-sidecar.paradedb.com
+      parameters:
+        configSecret: pgbouncer-demo-config
+  bootstrap:
+    initdb:
+      postInitApplicationSQL:
+        - CREATE ROLE pgbouncer_auth LOGIN PASSWORD 'local-demo-auth-password'
+        - CREATE SCHEMA pooler_auth
+        - REVOKE ALL ON SCHEMA pooler_auth FROM PUBLIC
+        - GRANT USAGE ON SCHEMA pooler_auth TO pgbouncer_auth
+        - >-
+          CREATE FUNCTION pooler_auth.lookup(in username text, out uname text, out phash text)
+          RETURNS record LANGUAGE sql SECURITY DEFINER
+          SET search_path = pg_catalog, pg_temp
+          AS 'SELECT rolname::text,
+          CASE WHEN rolvaliduntil < now() THEN NULL ELSE rolpassword END
+          FROM pg_catalog.pg_authid
+          WHERE rolname = username AND rolcanlogin AND NOT rolsuper'
+        - REVOKE ALL ON FUNCTION pooler_auth.lookup(text) FROM PUBLIC
+        - GRANT EXECUTE ON FUNCTION pooler_auth.lookup(text) TO pgbouncer_auth
+  managed:
+    services:
+      additional:
+        - selectorType: rw
+          serviceTemplate:
+            metadata:
+              name: pgbouncer-demo-pool-rw
+            spec:
+              ports:
+                - name: postgres
+                  port: 6432
+                  targetPort: 6432
+        - selectorType: ro
+          serviceTemplate:
+            metadata:
+              name: pgbouncer-demo-pool-ro
+            spec:
+              ports:
+                - name: postgres
+                  port: 6432
+                  targetPort: 6432

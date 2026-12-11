@@ -1,0 +1,107 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: pgbouncer-sidecar-selfsigned
+  namespace: cnpg-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: pgbouncer-sidecar-server
+  namespace: cnpg-system
+spec:
+  secretName: pgbouncer-sidecar-server-tls
+  dnsNames:
+    - pgbouncer-sidecar
+    - pgbouncer-sidecar.cnpg-system.svc
+  usages: [server auth]
+  issuerRef:
+    name: pgbouncer-sidecar-selfsigned
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: pgbouncer-sidecar-client
+  namespace: cnpg-system
+spec:
+  secretName: pgbouncer-sidecar-client-tls
+  commonName: cnpg-operator-client
+  usages: [client auth]
+  issuerRef:
+    name: pgbouncer-sidecar-selfsigned
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer-sidecar
+  namespace: cnpg-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pgbouncer-sidecar
+  template:
+    metadata:
+      labels:
+        app: pgbouncer-sidecar
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: plugin
+          image: pgbouncer-sidecar-plugin:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --server-address=:9090
+            - --server-cert=/tls/server/tls.crt
+            - --server-key=/tls/server/tls.key
+            - --client-cert=/tls/client/tls.crt
+          ports:
+            - name: grpc
+              containerPort: 9090
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: server-tls
+              mountPath: /tls/server
+              readOnly: true
+            - name: client-tls
+              mountPath: /tls/client
+              readOnly: true
+      volumes:
+        - name: server-tls
+          secret:
+            secretName: pgbouncer-sidecar-server-tls
+        - name: client-tls
+          secret:
+            secretName: pgbouncer-sidecar-client-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgbouncer-sidecar
+  namespace: cnpg-system
+  labels:
+    cnpg.io/pluginName: pgbouncer-sidecar.paradedb.com
+  annotations:
+    cnpg.io/pluginPort: "9090"
+    cnpg.io/pluginServerSecret: pgbouncer-sidecar-server-tls
+    cnpg.io/pluginClientSecret: pgbouncer-sidecar-client-tls
+spec:
+  selector:
+    app: pgbouncer-sidecar
+  ports:
+    - name: grpc
+      port: 9090
+      targetPort: grpc
