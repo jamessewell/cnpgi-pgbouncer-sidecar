@@ -1,0 +1,2 @@
+# Unified diff context lines prefix the original Go indentation with a space.
+manager/*.patch whitespace=-space-before-tab,-blank-at-eof

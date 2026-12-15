@@ -1,0 +1,86 @@
+--- a/pkg/management/pgbouncer/config/config.go
++++ b/pkg/management/pgbouncer/config/config.go
+@@ -76,5 +76,5 @@
+ 	PgBouncerSocketDir = postgres.SocketDirectory
+ 	// PgBouncerPort is the port where pgbouncer will be listening
+-	PgBouncerPort = 5432
++	PgBouncerPort = 6432
+ 	// PgBouncerPortName is the name of the port where pgbouncer will be listening
+ 	PgBouncerPortName = "pgbouncer"
+@@ -82,5 +82,5 @@
+ 	pgBouncerIniTemplateString = `
+ [databases]
+-* = host={{.Pooler.Spec.Cluster.Name}}-{{.Pooler.Spec.Type}}
++* = host=127.0.0.1 port=5432
+
+ [pgbouncer]
+@@ -131,5 +131,5 @@
+ 	forcedPgBouncerParameters = map[string]string{
+ 		"unix_socket_dir":      PgBouncerSocketDir,
+-		"listen_port":          "5432",
++		"listen_port":          fmt.Sprint(PgBouncerPort),
+ 		"listen_addr":          "*",
+ 		"admin_users":          PgBouncerAdminUser,
+--- a/internal/pgbouncer/management/controller/manager.go
++++ b/internal/pgbouncer/management/controller/manager.go
+@@ -25,4 +25,5 @@
+ 	"context"
+ 	"fmt"
++	"os"
+ 	"time"
+
+@@ -45,4 +46,5 @@
+ // the one of this pgbouncer instance
+ type PgBouncerReconciler struct {
++	MetricsTLS           bool
+ 	client               ctrl.WithWatch
+ 	poolerWatch          watch.Interface
+@@ -192,4 +194,8 @@
+ // changed or not
+ func (r *PgBouncerReconciler) writePgBouncerConfig(ctx context.Context, pooler *apiv1.Pooler) (bool, error) {
++	if pooler.Spec.Cluster.Name != os.Getenv("CLUSTER_NAME") {
++		return false, fmt.Errorf("Pooler %s belongs to a different Cluster", pooler.Name)
++	}
++
+ 	var (
+ 		secrets     *config.Secrets
+@@ -233,4 +239,6 @@
+ 	}
+
++	r.MetricsTLS = pooler.IsMetricsTLSEnabled()
++
+ 	// Write the startup configuration for PgBouncer
+ 	if _, err := r.writePgBouncerConfig(ctx, &pooler); err != nil {
+--- a/internal/cmd/manager/pgbouncer/run/cmd.go
++++ b/internal/cmd/manager/pgbouncer/run/cmd.go
+@@ -117,4 +117,15 @@
+
+ 	contextLogger := log.FromContext(ctx)
++	reconciler, err := controller.NewPgBouncerReconciler(opts.poolerNamespacedName)
++	if err != nil {
++		return fmt.Errorf("while initializing the new reconciler: %w", err)
++	}
++
++	err = reconciler.Init(ctx)
++	if err != nil {
++		return fmt.Errorf("while initializing reconciler: %w", err)
++	}
++
++	opts.metricsPortTLS = opts.metricsPortTLS || reconciler.MetricsTLS
+ 	contextLogger.Info("Starting CloudNativePG PgBouncer Instance Manager",
+ 		"version", versions.Version,
+@@ -124,14 +135,4 @@
+ 	if err = startWebServer(ctx, opts.metricsTLSConfig()); err != nil {
+ 		return fmt.Errorf("while starting the web server: %w", err)
+-	}
+-
+-	reconciler, err := controller.NewPgBouncerReconciler(opts.poolerNamespacedName)
+-	if err != nil {
+-		return fmt.Errorf("while initializing the new reconciler: %w", err)
+-	}
+-
+-	err = reconciler.Init(ctx)
+-	if err != nil {
+-		return fmt.Errorf("while initializing reconciler: %w", err)
+ 	}
+

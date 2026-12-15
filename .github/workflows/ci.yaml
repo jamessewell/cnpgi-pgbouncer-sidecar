@@ -10,7 +10,7 @@ permissions:
 jobs:
   kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -24,8 +24,9 @@ jobs:
         run: |
           go install sigs.k8s.io/kind@v0.32.0
           docker build -t pgbouncer-sidecar-plugin:dev .
+          docker build -t pgbouncer-sidecar-manager:dev manager
           kind create cluster --name pgbouncer-sidecar --wait 90s
-          kind load docker-image pgbouncer-sidecar-plugin:dev --name pgbouncer-sidecar
+          kind load docker-image pgbouncer-sidecar-plugin:dev pgbouncer-sidecar-manager:dev --name pgbouncer-sidecar
       - name: Install CNPG and cert-manager
         run: |
           kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.30.2/releases/cnpg-1.30.2.yaml
@@ -37,20 +38,28 @@ jobs:
         run: |
           kubectl apply -f deploy/plugin.yaml
           kubectl -n cnpg-system rollout status deployment/pgbouncer-sidecar --timeout=180s
+          kubectl -n cnpg-system rollout restart deployment/cnpg-controller-manager
+          kubectl -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=180s
           kubectl apply -f examples/cluster.yaml
           kubectl wait --for=condition=Ready cluster/pgbouncer-demo --timeout=300s
+      - name: Check live reload and pause/resume on both sidecars
+        run: bash test/managed.sh
+      - name: Verify CNPG reissues the test pooler certificate without restarting either sidecar
+        run: |
+          test "$(kubectl config current-context)" = kind-pgbouncer-sidecar
+          bash test/rotate.sh
       - name: Query both pooled Services
         run: |
           primary=$(kubectl get cluster pgbouncer-demo -o jsonpath='{.status.currentPrimary}')
           password=$(kubectl get secret pgbouncer-demo-app -o jsonpath='{.data.password}' | base64 -d)
           echo "::add-mask::$password"
           query_pool() {
-            kubectl exec "$primary" -c postgres -- env PGPASSWORD="$password" PGCONNECT_TIMEOUT=5 \
+            kubectl exec "$primary" -c postgres -- env PGPASSWORD="$password" PGSSLMODE=require PGCONNECT_TIMEOUT=5 \
               psql -XAt -v ON_ERROR_STOP=1 -h "pgbouncer-demo-pool-$1" -p 6432 -U app -d app \
-              -c 'SELECT current_user, pg_is_in_recovery(), inet_server_addr(), inet_server_port()'
+              -c 'SELECT current_user, pg_is_in_recovery(), inet_server_addr(), inet_server_port(), ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()'
           }
           for attempt in {1..10}; do
-            if [[ $(query_pool rw) == 'app|f|127.0.0.1|5432' && $(query_pool ro) == 'app|t|127.0.0.1|5432' ]]; then
+            if [[ $(query_pool rw) == 'app|f|127.0.0.1|5432|t' && $(query_pool ro) == 'app|t|127.0.0.1|5432|t' ]]; then
               exit 0
             fi
             sleep 2
@@ -59,4 +68,4 @@ jobs:
           exit 1
       - name: Show cluster state on failure
         if: failure()
-        run: kubectl get clusters,pods,services -A
+        run: kubectl get clusters,poolers,pods,services -A
